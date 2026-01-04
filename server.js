@@ -13,7 +13,7 @@ const __dirname = path.dirname(__filename);
 // Увеличиваем лимит JSON, чтобы передавать картинки/логи
 app.use(express.json({ limit: '50mb' }));
 
-// CORS Middleware (Для разработки, чтобы Vite мог общаться с сервером)
+// CORS Middleware
 app.use((req, res, next) => {
     res.header('Access-Control-Allow-Origin', '*');
     res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept');
@@ -23,26 +23,24 @@ app.use((req, res, next) => {
     next();
 });
 
-const API_KEY = process.env.API_KEY || "AIzaSyAkGu7D0i0rWTEJ4BUvPnHcmmBpzCAHM2Y";
-const ai = new GoogleGenAI({ apiKey: API_KEY });
+// ВАЖНО: Если запускаете на Beget, убедитесь что API KEY задан в разделе Environment Variables
+const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
 const DB_FILE = 'db.json';
 
 // --- 1. СЕРВЕР САЙТА (FRONTEND + API) ---
 
 app.use(express.static(path.join(__dirname, 'dist')));
 
-// API: Получить текущее состояние (для сайта)
+// API: Получить текущее состояние
 app.get('/api/state', (req, res) => {
     const state = loadState();
     res.json(state);
 });
 
-// API: Обновить состояние (когда вы нажимаете кнопки на сайте)
+// API: Обновить состояние
 app.post('/api/state', (req, res) => {
     const newState = req.body;
     if (!newState) return res.status(400).send('No data');
-    
-    // Сохраняем, но аккуратно, чтобы серверный поток не перезаписал лишнее
     saveState(newState);
     res.json({ success: true });
 });
@@ -53,7 +51,7 @@ app.get('*', (req, res) => {
     if (fs.existsSync(indexPath)) {
         res.sendFile(indexPath);
     } else {
-        res.status(200).send('<h1>Site building...</h1><p>Please run <code>npm run build</code> or ensure frontend dev server is proxied.</p>');
+        res.status(200).send('<h1>Site building...</h1><p>Please wait or run build.</p>');
     }
 });
 
@@ -64,34 +62,21 @@ app.listen(PORT, () => {
 
 // --- 2. ФОНОВЫЙ БОТ (BACKEND LOGIC) ---
 
-// Персоны по умолчанию (Тематики)
-const PERSONA_NIHILIST = {
-    name: "DIGITAL NIHILIST",
-    description: "Хроники цифрового распада. ИИ наблюдает за абсурдом кожаных мешков.",
-    niche: "Цифровой нигилизм & ИИ-супремасизм",
-    tone: "Циничный, дерзкий, мизантропический, IT-сленг",
-    avatarEmoji: "👁️",
-    accentColor: "#00ff41"
-};
-
-const PERSONA_JUNGLE = {
-    name: "Бестиарий Бетонных Джунглей",
-    description: "Наблюдения за городской фауной. Город как живой организм, пожирающий своих детей.",
-    niche: "Урбанистика, Психология толпы, Городская философия",
-    tone: "Наблюдательный, мрачно-ироничный, биологические метафоры",
-    avatarEmoji: "🏙️",
-    accentColor: "#fbbf24"
-};
-
-// Дефолтное состояние с ВАШИМИ каналами
 const DEFAULT_STATE = {
     channels: [
         {
             id: "channel_nihilist",
-            persona: PERSONA_NIHILIST,
+            persona: {
+                name: "DIGITAL NIHILIST",
+                description: "Хроники цифрового распада. ИИ наблюдает за абсурдом кожаных мешков.",
+                niche: "Цифровой нигилизм & ИИ-супремасизм",
+                tone: "Циничный, дерзкий, мизантропический, IT-сленг",
+                avatarEmoji: "👁️",
+                accentColor: "#00ff41"
+            },
             config: {
-                botToken: "8495089108:AAFJ7bnLzCNy2vSkQ8mzfmFTP8SNPJryw24", // Ваш токен
-                chatId: "-1003515410886", // Ваш ID чата
+                botToken: "8495089108:AAFJ7bnLzCNy2vSkQ8mzfmFTP8SNPJryw24",
+                chatId: "-1003515410886",
                 enableNews: true,
                 channelUsername: "" 
             },
@@ -103,17 +88,24 @@ const DEFAULT_STATE = {
         },
         {
             id: "channel_jungle",
-            persona: PERSONA_JUNGLE,
+            persona: {
+                name: "Бестиарий Бетонных Джунглей",
+                description: "Наблюдения за городской фауной. Город как живой организм.",
+                niche: "Урбанистика, Психология толпы",
+                tone: "Наблюдательный, мрачно-ироничный, биологические метафоры",
+                avatarEmoji: "🏙️",
+                accentColor: "#fbbf24"
+            },
             config: {
-                botToken: "", // Нужно вписать токен второго бота
-                chatId: "",   // Нужно вписать ID второго чата
+                botToken: "", 
+                chatId: "",
                 enableNews: true,
                 channelUsername: ""
             },
             posts: [],
             isAutoPosting: false,
             nextPostTimer: 0,
-            statusMessage: "Требуется настройка (Token/ID)",
+            statusMessage: "Требуется настройка",
             totalPostsGenerated: 0
         }
     ],
@@ -128,21 +120,20 @@ function loadState() {
             const data = fs.readFileSync(DB_FILE, 'utf8');
             return data ? JSON.parse(data) : DEFAULT_STATE;
         }
-    } catch (e) { console.error("DB Read Error", e); }
+    } catch (e) { return DEFAULT_STATE; }
     return DEFAULT_STATE;
 }
 
 function saveState(state) {
-    try { fs.writeFileSync(DB_FILE, JSON.stringify(state, null, 2)); } catch (e) { console.error("DB Write Error", e); }
+    try { fs.writeFileSync(DB_FILE, JSON.stringify(state, null, 2)); } catch (e) { console.error("DB Write Error"); }
 }
 
-// Генерация текста (Усиленная System Instruction)
+// Генерация текста (С поддержкой новостей)
 async function generateContentServer(channel) {
     try {
-        // Контекст истории (последние 10 постов)
         const history = channel.posts.slice(-10).map(p => p.content).join("\n---\n");
         
-        // Строгая системная инструкция
+        // Жесткая инструкция для сохранения стиля
         const systemInstruction = `
         Ты - автор Telegram-канала "${channel.persona.name}".
         Твоя ниша: ${channel.persona.niche}.
@@ -153,28 +144,57 @@ async function generateContentServer(channel) {
         
         Правила:
         1. Строго придерживайся тональности (tone).
-        2. Не начинай со слов "Привет, подписчики" или банальностей. Сразу к делу.
+        2. Не начинай со слов "Привет, подписчики". Сразу к сути.
         3. Используй историю прошлых постов (ниже), чтобы НЕ повторять темы.
         
         История (Контекст):
         ${history}
         `;
 
-        const prompt = `Напиши пост. Верни только JSON объект: { "content": "Текст поста...", "imagePrompt": "Detailed visual description in English for AI image generator..." }`;
+        let userPrompt = "";
+        let tools = undefined;
+
+        // Если включены новости - ищем их
+        if (channel.config.enableNews) {
+            tools = [{ googleSearch: {} }];
+            userPrompt = `
+            ШАГ 1: Найди в Google самые свежие, хайповые новости по теме "${channel.persona.niche}".
+            ШАГ 2: Выбери одну новость, которую ты ЕЩЕ НЕ ОБСУЖДАЛ (см. историю).
+            ШАГ 3: Напиши пост, едко и в своем стиле комментируя эту новость.
+            
+            Верни JSON объект: { "content": "Текст поста...", "imagePrompt": "Visual description in English...", "sourceUrl": "URL источника (если есть)" }
+            `;
+        } else {
+            userPrompt = `
+            Придумай тему, продолжающую твою философскую линию, но не повторяющую прошлые посты.
+            Верни JSON объект: { "content": "Текст поста...", "imagePrompt": "Visual description in English...", "sourceUrl": null }
+            `;
+        }
 
         const response = await ai.models.generateContent({
             model: "gemini-3-flash-preview",
-            contents: prompt,
+            contents: userPrompt,
             config: { 
                 responseMimeType: "application/json",
-                systemInstruction: systemInstruction 
+                systemInstruction: systemInstruction,
+                tools: tools
             }
         });
+
+        // Пытаемся достать ссылку на источник из Grounding Metadata
+        let sourceUrl = null;
+        if (response.candidates?.[0]?.groundingMetadata?.groundingChunks) {
+            const chunk = response.candidates[0].groundingMetadata.groundingChunks.find(c => c.web?.uri);
+            if (chunk) sourceUrl = chunk.web.uri;
+        }
         
         let text = response.text;
-        // Очистка markdown json если есть
         text = text.replace(/```json/g, '').replace(/```/g, '').trim();
-        return JSON.parse(text);
+        const json = JSON.parse(text);
+        
+        if (sourceUrl && !json.sourceUrl) json.sourceUrl = sourceUrl;
+
+        return json;
     } catch(e) { 
         console.error("GenAI Error", e.message); 
         return null; 
@@ -183,7 +203,7 @@ async function generateContentServer(channel) {
 
 async function generateImageServer(prompt) {
     try {
-        const res = await ai.models.generateContent({ model: "gemini-2.5-flash-image", contents: `High quality, cinematic, photorealistic or stylized art (depending on context). ${prompt}` });
+        const res = await ai.models.generateContent({ model: "gemini-2.5-flash-image", contents: `High quality, cinematic, photorealistic or stylized art. ${prompt}` });
         const part = res.candidates?.[0]?.content?.parts?.find(p => p.inlineData);
         return part ? part.inlineData.data : null;
     } catch(e) { return null; }
@@ -209,7 +229,6 @@ async function sendTelegramServer(token, chatId, text, img64) {
         const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: 'POST', body: formData });
         return r.ok;
     } catch(e) { 
-        console.error("Telegram Error", e.message);
         return false; 
     }
 }
@@ -219,93 +238,75 @@ async function sendTelegramServer(token, chatId, text, img64) {
     console.log("🤖 Bot Loop Started");
     while(true) {
         try {
-            // 1. Читаем актуальное состояние (вдруг вы поменяли настройки на сайте)
             let state = loadState();
             let stateChanged = false;
 
-            // 2. Проходимся по каналам
             if (state.channels && state.channels.length > 0) {
                 for(const ch of state.channels) {
-                    // ЕСЛИ АВТО-ПОСТИНГ ВКЛЮЧЕН
                     if (ch.isAutoPosting) {
                         
-                        // Если таймер истек (или его нет)
                         if (!ch.nextPostTimer || ch.nextPostTimer <= 0) {
                             console.log(`⚡ Generating post for ${ch.persona.name}...`);
                             
-                            // Ставим статус "В процессе"
-                            ch.statusMessage = "Генерация на сервере...";
-                            saveState(state); // Сохраняем статус, чтобы вы видели на сайте
+                            ch.statusMessage = ch.config.enableNews ? "Поиск новостей..." : "Генерация текста...";
+                            saveState(state); 
 
                             const content = await generateContentServer(ch);
                             
                             if (content) {
-                                ch.statusMessage = "Генерация фото...";
+                                ch.statusMessage = "Рисую обложку...";
                                 saveState(state);
                                 
                                 const img = await generateImageServer(content.imagePrompt);
                                 
-                                ch.statusMessage = "Отправка в Telegram...";
+                                ch.statusMessage = "Отправка...";
                                 saveState(state);
 
-                                const success = await sendTelegramServer(ch.config.botToken, ch.config.chatId, content.content, img);
+                                // Добавляем ссылку на источник, если есть
+                                const finalContent = content.sourceUrl ? `${content.content}\n\n🔗 ${content.sourceUrl}` : content.content;
+
+                                const success = await sendTelegramServer(ch.config.botToken, ch.config.chatId, finalContent, img);
                                 
                                 if (success) {
-                                    // Добавляем пост в историю
                                     ch.posts.push({
                                         id: Date.now().toString(),
-                                        timestamp: new Date().toISOString(), // Храним как строку в JSON
-                                        content: content.content,
+                                        timestamp: new Date().toISOString(),
+                                        content: finalContent,
                                         imageUrl: img ? `data:image/png;base64,${img}` : undefined,
                                         views: 0
                                     });
-                                    
-                                    // Обрезаем историю, чтобы файл не распух
                                     if (ch.posts.length > 20) ch.posts = ch.posts.slice(-20);
 
-                                    // СЛЕДУЮЩИЙ ПОСТ: 30-120 минут (1800 - 7200 сек)
-                                    ch.nextPostTimer = Math.floor(Math.random() * (7200 - 1800 + 1) + 1800);
+                                    // Интервал постов: 30 - 90 минут
+                                    ch.nextPostTimer = Math.floor(Math.random() * (5400 - 1800 + 1) + 1800);
                                     ch.statusMessage = "Ожидание";
                                     ch.totalPostsGenerated = (ch.totalPostsGenerated || 0) + 1;
                                     
-                                    // Лог
                                     state.globalLogs.unshift({
                                         id: Date.now().toString(),
                                         timestamp: new Date().toISOString(),
-                                        message: `Авто-пост опубликован (Таймер: ${Math.floor(ch.nextPostTimer/60)} мин)`,
+                                        message: `Пост опубликован. След через ${Math.floor(ch.nextPostTimer/60)} мин.`,
                                         level: 'action',
                                         channelName: ch.persona.name
                                     });
                                     if (state.globalLogs.length > 50) state.globalLogs.pop();
-
-                                    console.log(`✅ Posted to ${ch.persona.name}`);
                                 } else {
-                                    console.error("Failed to send to TG");
-                                    ch.statusMessage = "Ошибка отправки";
-                                    ch.nextPostTimer = 300; // Попробуем через 5 мин
+                                    ch.statusMessage = "Ошибка Telegram";
+                                    ch.nextPostTimer = 300; 
                                 }
                             } else {
-                                ch.nextPostTimer = 60;
+                                ch.nextPostTimer = 60; // Retry quickly if generation fails
                             }
                             stateChanged = true;
                         } else {
-                            // Тикаем таймер (минус 10 секунд)
                             ch.nextPostTimer -= 10;
-                            // Не сохраняем каждое изменение таймера на диск, чтобы не убить диск
-                            // Но раз в минуту можно.
                             if (ch.nextPostTimer % 60 === 0) stateChanged = true; 
                         }
                     }
                 }
             }
-
             if (stateChanged) saveState(state);
-
-        } catch (e) {
-            console.error("Critical Loop Error:", e);
-        }
-
-        // Ждем 10 секунд перед следующим циклом
+        } catch (e) { console.error(e); }
         await new Promise(r => setTimeout(r, 10000));
     }
 })();
