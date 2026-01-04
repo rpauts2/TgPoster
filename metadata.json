@@ -1,0 +1,5 @@
+{
+  "name": "Gemini Auto-Channel",
+  "description": "An automated Telegram-style channel manager where Gemini chooses the persona, niche, and content, posting automatically.",
+  "requestFramePermissions": []
+}

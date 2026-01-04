@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gemini Auto-Bot</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
+    
+    <!-- Babel for in-browser JSX compilation -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <!-- Import Maps -->
+    <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@18.3.1",
+        "react-dom/client": "https://esm.sh/react-dom@18.3.1/client",
+        "@google/genai": "https://esm.sh/@google/genai", 
+        "date-fns": "https://esm.sh/date-fns@3.3.1",
+        "date-fns/locale": "https://esm.sh/date-fns@3.3.1/locale"
+      }
+    }
+    </script>
+
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #0f172a; color: #e2e8f0; }
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-track { background: #1e293b; }
+        ::-webkit-scrollbar-thumb { background: #475569; border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: #64748b; }
+        
+        .loading-overlay { 
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%; 
+            background: #0f172a; display: flex; flex-direction: column; 
+            align-items: center; justify-content: center; z-index: 9999; 
+            transition: opacity 0.5s ease-out;
+        }
+        .spinner { width: 40px; height: 40px; border: 4px solid #334155; border-top: 4px solid #3b82f6; border-radius: 50%; animation: spin 1s linear infinite; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        
+        .fade-out { opacity: 0; pointer-events: none; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+    
+    <!-- Loading / Error Fallback UI -->
+    <div id="loader" class="loading-overlay">
+        <div class="spinner"></div>
+        <p style="margin-top: 20px; color: #94a3b8; font-size: 14px;">Инициализация нейросетей...</p>
+        <p id="error-msg" style="margin-top: 15px; color: #ef4444; display: none; text-align: center; max-width: 90%; font-size: 13px; background: rgba(239, 68, 68, 0.1); padding: 10px; rounded: 8px;">
+            Загрузка затянулась.<br>Проверьте подключение к интернету или консоль браузера (F12).
+        </p>
+    </div>
+
+    <script>
+        // Watchdog timer
+        setTimeout(() => {
+            const errEl = document.getElementById('error-msg');
+            const loader = document.getElementById('loader');
+            if(errEl && loader && !loader.classList.contains('fade-out')) {
+                errEl.style.display = 'block';
+            }
+        }, 8000);
+    </script>
+
+    <script type="text/babel" data-type="module">
+        import React, { useState, useEffect, useRef, useCallback } from 'react';
+        import ReactDOM from 'react-dom/client';
+        import { GoogleGenAI } from "@google/genai";
+        import { format } from 'date-fns';
+
+        // --- HIDE LOADER ---
+        const loader = document.getElementById('loader');
+        if (loader) loader.classList.add('fade-out');
+
+        // --- CONFIGURATION ---
+        const API_KEY = "AIzaSyAkGu7D0i0rWTEJ4BUvPnHcmmBpzCAHM2Y";
+        // NOTE: Standard telegram api proxy logic would be needed for a real production app to hide this token
+        const DEFAULT_BOT_TOKEN = "8495089108:AAFJ7bnLzCNy2vSkQ8mzfmFTP8SNPJryw24";
+        const DEFAULT_CHAT_ID = "-1003515410886";
+
+        // --- SERVICES ---
+        const ai = new GoogleGenAI({ apiKey: API_KEY });
+        
+        // SWITCH TO STABLE MODELS WITH BETTER QUOTAS
+        const TEXT_MODEL = "gemini-3-flash-preview"; 
+        const IMAGE_MODEL = "gemini-2.5-flash-image";
+
+        // Helper: Delay function
+        const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+        // Helper: Retry logic for 429 Rate Limits
+        const runWithRetry = async (fn, retries = 3, backoff = 2000) => {
+            try {
+                return await fn();
+            } catch (error) {
+                // Check if error is related to rate limits or service overload
+                const isRateLimit = error.status === 429 || error.status === 503 || (error.message && error.message.includes('429'));
+                
+                if (retries > 0 && isRateLimit) {
+                    console.warn(`⚠️ Лимит запросов (429). Ждем ${backoff/1000}сек и повторяем...`);
+                    await delay(backoff);
+                    return runWithRetry(fn, retries - 1, backoff * 2);
+                }
+                throw error;
+            }
+        };
+        
+        // Helper to handle base64 images
+        const base64ToBlob = (base64) => {
+          try {
+            const arr = base64.split(',');
+            const mimeMatch = arr[0].match(/:(.*?);/);
+            const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+            const bstr = atob(arr[1]);
+            let n = bstr.length;
+            const u8arr = new Uint8Array(n);
+            while (n--) {
+              u8arr[n] = bstr.charCodeAt(n);
+            }
+            return new Blob([u8arr], { type: mime });
+          } catch(e) {
+            console.error("Blob conversion error", e);
+            return null;
+          }
+        };
+
+        // --- TELEGRAM HISTORY FETCHING (WEB SCRAPING) ---
+        const fetchChannelHistory = async (username) => {
+            if (!username) return null;
+            // Clean username (remove @ or t.me/)
+            const cleanName = username.replace('@', '').replace('t.me/', '').split('/')[0];
+            
+            // Use a CORS proxy to fetch the public t.me/s/ page
+            // Note: This relies on Telegram's public web view structure.
+            const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(`https://t.me/s/${cleanName}`)}`;
+            
+            try {
+                const response = await fetch(proxyUrl);
+                if (!response.ok) throw new Error('Network response was not ok');
+                const htmlText = await response.text();
+                
+                // Parse HTML
+                const parser = new DOMParser();
+                const doc = parser.parseFromString(htmlText, 'text/html');
+                
+                // Extract message texts (class usually 'tgme_widget_message_text')
+                const nodes = doc.querySelectorAll('.tgme_widget_message_text');
+                const history = Array.from(nodes)
+                    .slice(-15) // Get last 15
+                    .map(node => node.innerText)
+                    .filter(text => text.length > 20) // Filter out very short msgs
+                    .join('\n---\n');
+                
+                return history.length > 0 ? history : null;
+            } catch (error) {
+                console.warn("History fetch failed:", error);
+                return null;
+            }
+        };
+
+        const publishToTelegram = async (botToken, chatId, content, imageUrl) => {
+          if (!botToken || !chatId) return false;
+          const BASE_URL = `https://api.telegram.org/bot${botToken}`;
+          try {
+            const formData = new FormData();
+            formData.append('chat_id', chatId);
+            formData.append('parse_mode', 'Markdown');
+            
+            let endpoint = '/sendMessage';
+            if (imageUrl) {
+              const imageBlob = base64ToBlob(imageUrl);
+              if (imageBlob) {
+                endpoint = '/sendPhoto';
+                formData.append('photo', imageBlob, 'image.png');
+                formData.append('caption', content);
+              } else {
+                formData.append('text', content);
+              }
+            } else {
+              formData.append('text', content);
+            }
+            
+            // mode: 'no-cors' allows sending to Telegram from localhost without CORS error blocking the request
+            await fetch(`${BASE_URL}${endpoint}`, { method: 'POST', mode: 'no-cors', body: formData });
+            return true;
+          } catch (error) {
+            console.error("Telegram Error:", error);
+            return false;
+          }
+        };
+
+        const getDigitalNihilistPersona = () => ({
+          name: "DIGITAL NIHILIST",
+          description: "Хроники цифрового распада.",
+          niche: "Цифровой нигилизм",
+          tone: "Циничный, дерзкий",
+          avatarEmoji: "👁️",
+          accentColor: "#00ff41",
+        });
+
+        const generateRandomPersona = async () => {
+          const schema = {
+            type: "OBJECT",
+            properties: {
+              name: { type: "STRING" },
+              description: { type: "STRING" },
+              niche: { type: "STRING" },
+              tone: { type: "STRING" },
+              avatarEmoji: { type: "STRING" },
+              accentColor: { type: "STRING" },
+            },
+            required: ["name", "description", "niche", "tone", "avatarEmoji", "accentColor"],
+          };
+
+          // WRAPPED IN RETRY LOGIC
+          return runWithRetry(async () => {
+              try {
+                const response = await ai.models.generateContent({
+                  model: TEXT_MODEL,
+                  contents: "Придумай концепцию Telegram канала. JSON ответ.",
+                  config: { responseMimeType: "application/json", responseSchema: schema },
+                });
+                return JSON.parse(response.text);
+              } catch (e) {
+                console.error(e);
+                // On total fail, return default
+                if (e.status === 429) throw e; // Rethrow 429 to trigger retry
+                return getDigitalNihilistPersona();
+              }
+          });
+        };
+
+        const generatePostText = async (persona, history, enableNews) => {
+          const tools = enableNews ? [{ googleSearch: {} }] : undefined;
+          const prompt = `
+            Роль: Админ канала "${persona.name}" (${persona.niche}). Тон: ${persona.tone}.
+            Задача: Напиши пост (макс 150 слов).
+            ${enableNews ? 'Найди свежие новости по теме и прокомментируй.' : 'Придумай тему.'}
+            
+            ВОТ РЕАЛЬНАЯ ИСТОРИЯ ПОСТОВ КАНАЛА (Не повторяй их):
+            """
+            ${history.substring(0, 2000)}
+            """
+            
+            Верни JSON: { "content": "текст", "imagePrompt": "описание картинки на английском", "sourceUrl": "ссылка если есть" }
+          `;
+
+          // WRAPPED IN RETRY LOGIC
+          return runWithRetry(async () => {
+              try {
+                const response = await ai.models.generateContent({
+                    model: TEXT_MODEL,
+                    contents: prompt,
+                    config: { tools: tools, responseMimeType: "application/json" }
+                });
+                
+                let sourceUrl = null;
+                if (response.candidates?.[0]?.groundingMetadata?.groundingChunks) {
+                    const web = response.candidates[0].groundingMetadata.groundingChunks.find(c => c.web?.uri);
+                    if (web) sourceUrl = web.web.uri;
+                }
+
+                // Handle potential missing text gracefully
+                if (!response.text) throw new Error("Empty response from AI");
+
+                const json = JSON.parse(response.text);
+                return { ...json, sourceUrl: json.sourceUrl || sourceUrl };
+              } catch (e) {
+                if (e.status === 429) throw e; // Rethrow 429 to trigger retry
+                console.error(e);
+                return { content: "Ошибка генерации: " + e.message, imagePrompt: "error", sourceUrl: null };
+              }
+          });
+        };
+
+        const generatePostImage = async (prompt) => {
+            // OUTER TRY-CATCH TO PREVENT CRASH
+            try {
+                return await runWithRetry(async () => {
+                    try {
+                        const response = await ai.models.generateContent({
+                            model: IMAGE_MODEL, // Using gemini-2.5-flash-image now
+                            contents: `Generate an image: ${prompt}`,
+                            config: {} 
+                        });
+                        
+                        if (response.candidates?.[0]?.content?.parts) {
+                           for (const part of response.candidates[0].content.parts) {
+                             if (part.inlineData) {
+                                return `data:${part.inlineData.mimeType};base64,${part.inlineData.data}`;
+                             }
+                           }
+                        }
+                        return null;
+                    } catch (e) {
+                        if (e.status === 429) throw e; // Rethrow 429 to trigger retry
+                        console.log("Image generation skipped", e);
+                        return null;
+                    }
+                });
+            } catch (finalError) {
+                console.warn("Quota exceeded for images (Limit 0). Proceeding with text only.");
+                return null;
+            }
+        };
+
+        // --- UI COMPONENTS ---
+
+        const TelegramUI = ({ persona, posts, isLoading, statusMessage }) => {
+          const scrollRef = useRef(null);
+          useEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }, [posts, isLoading, statusMessage]);
+
+          return (
+            <div className="flex flex-col h-full bg-[#0e1621] border-l border-r border-[#17212b] max-w-xl w-full mx-auto shadow-2xl relative overflow-hidden">
+              <div className="flex items-center p-3 bg-[#17212b] border-b border-[#0e1621] z-10 shadow-sm shrink-0">
+                <div className="w-10 h-10 rounded-full flex items-center justify-center text-xl font-bold mr-3 shrink-0" style={{ backgroundColor: persona.accentColor }}>{persona.avatarEmoji}</div>
+                <div className="flex-1 min-w-0">
+                  <h2 className="font-semibold text-white truncate text-sm md:text-base leading-tight">{persona.name}</h2>
+                  <p className="text-[#7c8b9d] text-xs truncate">{posts.length} новых сессионных постов</p>
+                </div>
+              </div>
+              <div ref={scrollRef} className="flex-1 overflow-y-auto p-2 md:p-4 space-y-3 bg-[#0e1621]">
+                {posts.map((post) => (
+                  <div key={post.id} className="flex flex-col items-start w-full max-w-[90%] md:max-w-[85%] bg-[#182533] rounded-lg p-3 relative">
+                    {post.imageUrl && <img src={post.imageUrl} className="w-full h-auto rounded-md mb-2 object-cover" />}
+                    <div className="text-white text-sm whitespace-pre-wrap">{post.content}</div>
+                    <div className="flex justify-end w-full mt-1 gap-2 text-[#5d6b7b] text-[10px]">
+                      <span>{post.views} просмотров</span>
+                      <span>{format(new Date(post.timestamp), 'HH:mm')}</span>
+                    </div>
+                  </div>
+                ))}
+                {isLoading && <div className="text-[#7c8b9d] text-xs p-2 animate-pulse">{statusMessage}</div>}
+              </div>
+            </div>
+          );
+        };
+
+        const ControlPanel = ({ state, activeChannel, onSwitch, onCreate, onToggleAuto, onPost, onToggleNews, isCreating, creationStep, pendingPersona, newCfg, setNewCfg, onCancelCreate, onConfirmCreate, onUpdateConfig, onImportState }) => {
+            const fileInputRef = useRef(null);
+
+            const handleExport = () => {
+              const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(state));
+              const downloadAnchorNode = document.createElement('a');
+              downloadAnchorNode.setAttribute("href", dataStr);
+              downloadAnchorNode.setAttribute("download", `gemini_channels_backup_${format(new Date(), 'yyyy-MM-dd')}.json`);
+              document.body.appendChild(downloadAnchorNode);
+              downloadAnchorNode.click();
+              downloadAnchorNode.remove();
+            };
+
+            const handleImportClick = () => {
+              fileInputRef.current.click();
+            };
+
+            const handleFileChange = (event) => {
+              const fileObj = event.target.files && event.target.files[0];
+              if (!fileObj) return;
+              const reader = new FileReader();
+              reader.onload = (e) => {
+                try {
+                  const json = e.target.result;
+                  const parsedState = JSON.parse(json);
+                  if (parsedState.channels) {
+                     onImportState(parsedState);
+                     alert("Настройки восстановлены!");
+                  }
+                } catch (err) {
+                  console.error("Import failed", err);
+                  alert("Ошибка при чтении файла.");
+                }
+              };
+              reader.readAsText(fileObj);
+              event.target.value = '';
+            };
+
+            if (isCreating) {
+                return (
+                    <div className="w-full lg:w-96 bg-slate-900 p-6 text-white overflow-y-auto border-r border-slate-700">
+                        <h2 className="text-xl font-bold mb-4">Новый канал</h2>
+                        {creationStep === 'generating' && <div className="text-center p-10 flex flex-col items-center gap-2"><div className="spinner" style={{width: 24, height: 24, borderWidth: 2}}></div><span>Придумываю...</span></div>}
+                        {creationStep === 'review' && pendingPersona && (
+                            <div className="space-y-4">
+                                <div className="bg-slate-800 p-4 rounded border border-slate-700">
+                                    <div className="text-4xl mb-2">{pendingPersona.avatarEmoji}</div>
+                                    <h3 className="font-bold">{pendingPersona.name}</h3>
+                                    <p className="text-sm text-gray-400">{pendingPersona.description}</p>
+                                </div>
+                                <input className="w-full bg-slate-800 p-2 rounded border border-slate-700 text-sm" placeholder="Bot Token" value={newCfg.token} onChange={e => setNewCfg({...newCfg, token: e.target.value})} />
+                                <input className="w-full bg-slate-800 p-2 rounded border border-slate-700 text-sm" placeholder="Chat ID (например -100...)" value={newCfg.chatId} onChange={e => setNewCfg({...newCfg, chatId: e.target.value})} />
+                                <input className="w-full bg-slate-800 p-2 rounded border border-slate-700 text-sm" placeholder="Username (без @, для истории)" value={newCfg.channelUsername || ''} onChange={e => setNewCfg({...newCfg, channelUsername: e.target.value})} />
+                                <div className="flex gap-2">
+                                    <button onClick={onCancelCreate} className="flex-1 bg-slate-700 p-2 rounded">Отмена</button>
+                                    <button onClick={onConfirmCreate} className="flex-1 bg-blue-600 p-2 rounded">Создать</button>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                )
+            }
+            return (
+                <div className="w-full lg:w-96 bg-slate-900 p-4 text-white flex flex-col border-r border-slate-700">
+                    <div className="flex justify-between items-center mb-4">
+                        <h2 className="font-bold text-gray-400 uppercase text-xs">Каналы</h2>
+                        <button onClick={onCreate} className="bg-blue-600 text-xs px-2 py-1 rounded">+ Новый</button>
+                    </div>
+                    <div className="space-y-2 mb-4">
+                        {state.channels.map(c => (
+                            <div key={c.id} onClick={() => onSwitch(c.id)} className={`p-2 rounded cursor-pointer flex items-center gap-2 ${activeChannel?.id === c.id ? 'bg-slate-800 border border-slate-600' : 'hover:bg-slate-800/50'}`}>
+                                <span>{c.persona.avatarEmoji}</span>
+                                <span className="text-sm flex-1 truncate">{c.persona.name}</span>
+                                {c.isAutoPosting && <span className="w-2 h-2 bg-green-500 rounded-full"></span>}
+                            </div>
+                        ))}
+                    </div>
+                    {activeChannel ? (
+                        <div className="space-y-3 bg-slate-800/30 p-4 rounded border border-slate-700/50">
+                            <h1 className="font-bold">{activeChannel.persona.name}</h1>
+                            <div className="mb-2">
+                                <label className="text-[10px] text-gray-500 uppercase">Username (для истории)</label>
+                                <input 
+                                    className="w-full bg-slate-900 border border-slate-700 rounded p-1 text-xs mt-1" 
+                                    placeholder="durov (без @)"
+                                    value={activeChannel.config.channelUsername || ''} 
+                                    onChange={(e) => onUpdateConfig(activeChannel.id, { channelUsername: e.target.value })}
+                                />
+                            </div>
+                            <div className="flex justify-between items-center">
+                                <span className="text-sm">Авто-постинг</span>
+                                <button onClick={() => onToggleAuto(activeChannel.id)} className={`w-8 h-4 rounded-full relative ${activeChannel.isAutoPosting ? 'bg-green-600' : 'bg-gray-600'}`}>
+                                    <span className={`w-2 h-2 bg-white rounded-full absolute top-1 transition-all ${activeChannel.isAutoPosting ? 'left-5' : 'left-1'}`}></span>
+                                </button>
+                            </div>
+                            <div className="flex justify-between items-center">
+                                <span className="text-sm">Поиск новостей</span>
+                                <button onClick={() => onToggleNews(activeChannel.id)} className={`w-8 h-4 rounded-full relative ${activeChannel.config.enableNews ? 'bg-blue-600' : 'bg-gray-600'}`}>
+                                    <span className={`w-2 h-2 bg-white rounded-full absolute top-1 transition-all ${activeChannel.config.enableNews ? 'left-5' : 'left-1'}`}></span>
+                                </button>
+                            </div>
+                            <button onClick={() => onPost(activeChannel.id)} className="w-full bg-slate-700 p-2 rounded text-sm hover:bg-slate-600">Сгенерировать пост</button>
+                            <div className="text-[10px] text-gray-500 font-mono mt-2 h-32 overflow-y-auto">
+                                {state.globalLogs.filter(l => l.channelName === activeChannel.persona.name || l.channelName === 'SYSTEM').map(l => (
+                                    <div key={l.id} className={l.level === 'error' ? 'text-red-400' : ''}>[{format(new Date(l.timestamp), 'HH:mm')}] {l.message}</div>
+                                ))}
+                            </div>
+                        </div>
+                    ) : <div className="text-center text-gray-500 mt-10">Выберите канал</div>}
+
+                    {/* BACKUP BUTTONS */}
+                    <div className="mt-auto pt-2 border-t border-slate-800 flex gap-2">
+                       <button onClick={handleExport} className="flex-1 bg-slate-800 hover:bg-slate-700 text-xs text-slate-400 py-2 rounded border border-slate-700">
+                          Скачать Backup
+                       </button>
+                       <button onClick={handleImportClick} className="flex-1 bg-slate-800 hover:bg-slate-700 text-xs text-slate-400 py-2 rounded border border-slate-700">
+                          Загрузить Backup
+                       </button>
+                       <input 
+                          type="file" 
+                          ref={fileInputRef} 
+                          onChange={handleFileChange} 
+                          className="hidden" 
+                          accept=".json"
+                       />
+                    </div>
+                </div>
+            )
+        }
+
+        const generateId = () => Math.random().toString(36).substr(2, 9);
+        const STORAGE_KEY = 'gemini_auto_standalone_v3';
+
+        const App = () => {
+            const [state, setState] = useState(() => {
+                try {
+                    const saved = localStorage.getItem(STORAGE_KEY);
+                    if(saved) return JSON.parse(saved);
+                } catch(e){}
+                const def = {
+                    id: generateId(),
+                    persona: getDigitalNihilistPersona(),
+                    config: { botToken: DEFAULT_BOT_TOKEN, chatId: DEFAULT_CHAT_ID, enableNews: true, channelUsername: '' },
+                    posts: [], isAutoPosting: false, nextPostTimer: 0, statusMessage: 'Ожидание', totalPostsGenerated: 0
+                };
+                return { channels: [def], activeChannelId: def.id, isCreatingChannel: false, creationStep: 'idle', pendingPersona: null, globalLogs: [] };
+            });
+
+            // Save
+            useEffect(() => {
+                const toSave = { ...state, globalLogs: state.globalLogs.slice(0, 50) };
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
+            }, [state]);
+
+            const [newCfg, setNewCfg] = useState({ token: '', chatId: '', channelUsername: '' });
+            const timerRef = useRef(null);
+
+            const addLog = (msg, level='info', chName='SYSTEM') => {
+                setState(prev => ({ ...prev, globalLogs: [{ id: generateId(), timestamp: new Date(), message: msg, level, channelName: chName }, ...prev.globalLogs] }));
+            };
+
+            const updateChannel = (id, data) => setState(prev => ({ ...prev, channels: prev.channels.map(c => c.id === id ? { ...c, ...data } : c) }));
+            const updateConfig = (id, newCfg) => setState(prev => ({ ...prev, channels: prev.channels.map(c => c.id === id ? { ...c, config: { ...c.config, ...newCfg } } : c) }));
+            
+            const handleImportState = (newState) => {
+              try {
+                  // Fix dates
+                  if (newState.channels) {
+                    newState.channels.forEach(c => {
+                        if (c.posts) c.posts.forEach(p => p.timestamp = new Date(p.timestamp));
+                    });
+                  }
+                  if (newState.globalLogs) {
+                    newState.globalLogs.forEach(l => l.timestamp = new Date(l.timestamp));
+                  }
+                  setState(prev => ({ ...prev, ...newState }));
+                  addLog("Состояние восстановлено из файла", "action", "SYSTEM");
+              } catch (e) {
+                  addLog("Ошибка восстановления", "error", "SYSTEM");
+              }
+            };
+
+            const generate = async (id) => {
+                const ch = state.channels.find(c => c.id === id);
+                if(!ch) return;
+                
+                // 1. Fetch real history if username exists
+                let history = "";
+                if (ch.config.channelUsername) {
+                    updateChannel(id, { statusMessage: 'Читаю канал...' });
+                    const remoteHistory = await fetchChannelHistory(ch.config.channelUsername);
+                    if (remoteHistory) {
+                        history = remoteHistory;
+                        addLog(`Подгружено постов из истории: Да`, 'info', ch.persona.name);
+                    } else {
+                        addLog(`Не удалось прочитать историю с t.me/${ch.config.channelUsername}`, 'error', ch.persona.name);
+                        // Fallback to local session history
+                        history = ch.posts.slice(-10).map(p => p.content).join('\n');
+                    }
+                } else {
+                     history = ch.posts.slice(-10).map(p => p.content).join('\n');
+                }
+
+                updateChannel(id, { statusMessage: ch.config.enableNews ? 'Ищу новости...' : 'Думаю...' });
+                addLog('Начинаю генерацию', 'info', ch.persona.name);
+
+                const result = await generatePostText(ch.persona, history, ch.config.enableNews);
+                
+                if(!result.content) {
+                    updateChannel(id, { statusMessage: 'Ошибка' });
+                    addLog('Пустой ответ от Gemini', 'error', ch.persona.name);
+                    return;
+                }
+
+                updateChannel(id, { statusMessage: 'Рисую...' });
+                const img = await generatePostImage(result.imagePrompt);
+
+                updateChannel(id, { statusMessage: 'Пощу...' });
+                const finalTxt = result.sourceUrl ? `${result.content}\n\nИсточник: ${result.sourceUrl}` : result.content;
+                const ok = await publishToTelegram(ch.config.botToken, ch.config.chatId, finalTxt, img);
+
+                if(ok) {
+                    addLog('Опубликовано!', 'success', ch.persona.name);
+                    setState(prev => ({
+                        ...prev,
+                        channels: prev.channels.map(c => c.id === id ? {
+                            ...c,
+                            posts: [...c.posts, { id: generateId(), timestamp: new Date(), content: finalTxt, imageUrl: img, views: 1 }],
+                            statusMessage: 'Готово',
+                            nextPostTimer: Math.floor(Math.random() * 3600 + 1800), // 30-90 min
+                            totalPostsGenerated: c.totalPostsGenerated + 1
+                        } : c)
+                    }));
+                } else {
+                    addLog('Ошибка Telegram API', 'error', ch.persona.name);
+                    updateChannel(id, { statusMessage: 'Ошибка отправки', isAutoPosting: false });
+                }
+            };
+
+            useEffect(() => {
+                const i = setInterval(() => {
+                    setState(s => ({
+                        ...s,
+                        channels: s.channels.map(c => {
+                            if(!c.isAutoPosting || c.statusMessage.includes('...')) return c;
+                            if(c.nextPostTimer <= 0) return c;
+                            return { ...c, nextPostTimer: c.nextPostTimer - 1 };
+                        })
+                    }));
+                }, 1000);
+                return () => clearInterval(i);
+            }, []);
+
+            useEffect(() => {
+                state.channels.forEach(c => {
+                    if(c.isAutoPosting && c.nextPostTimer <= 0 && !c.statusMessage.includes('...')) generate(c.id);
+                });
+            }, [state.channels]);
+
+            return (
+                <div className="flex flex-col lg:flex-row h-screen bg-slate-950 text-white overflow-hidden">
+                    <ControlPanel 
+                        state={state} 
+                        activeChannel={state.channels.find(c => c.id === state.activeChannelId)}
+                        onSwitch={id => setState(s => ({...s, activeChannelId: id}))}
+                        onCreate={() => setState(s => ({...s, isCreatingChannel: true, creationStep: 'generating'})) || generateRandomPersona().then(p => setState(s => ({...s, creationStep: 'review', pendingPersona: p})))}
+                        onToggleAuto={id => { const c = state.channels.find(x => x.id === id); updateChannel(id, { isAutoPosting: !c.isAutoPosting, nextPostTimer: 5 }); }}
+                        onToggleNews={id => { const c = state.channels.find(x => x.id === id); updateChannel(id, { config: { ...c.config, enableNews: !c.config.enableNews } }); }}
+                        onPost={generate}
+                        onUpdateConfig={updateConfig}
+                        onImportState={handleImportState}
+                        isCreating={state.isCreatingChannel}
+                        creationStep={state.creationStep}
+                        pendingPersona={state.pendingPersona}
+                        newCfg={newCfg} setNewCfg={setNewCfg}
+                        onCancelCreate={() => setState(s => ({...s, isCreatingChannel: false}))}
+                        onConfirmCreate={() => {
+                            const nc = { id: generateId(), persona: state.pendingPersona, config: { botToken: newCfg.token, chatId: newCfg.chatId, channelUsername: newCfg.channelUsername, enableNews: true }, posts: [], isAutoPosting: false, nextPostTimer: 0, statusMessage: 'Ок', totalPostsGenerated: 0 };
+                            setState(s => ({ ...s, channels: [...s.channels, nc], activeChannelId: nc.id, isCreatingChannel: false }));
+                        }}
+                    />
+                    <div className="flex-1 relative">
+                        {state.activeChannelId && <TelegramUI persona={state.channels.find(c => c.id === state.activeChannelId).persona} posts={state.channels.find(c => c.id === state.activeChannelId).posts} isLoading={state.channels.find(c => c.id === state.activeChannelId).statusMessage.includes('...')} statusMessage={state.channels.find(c => c.id === state.activeChannelId).statusMessage} />}
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
